@@ -1,157 +1,116 @@
 import React, { useState } from 'react';
 import { X, Loader2, CheckCircle } from 'lucide-react';
 import { useProduct } from '../context/ProductContext';
-import CustomSelect from './CustomSelect';
+
+const EMPTY = { category: '', productName: '', sku: '' };
+const norm = (v) => String(v || '').trim().toLowerCase();
+const uniq = (arr) => [...new Set(arr.filter(Boolean))].sort();
+const post = (apiUrl, params) =>
+    fetch(apiUrl, { method: 'POST', body: new URLSearchParams(params) }).then(res => res.json());
 
 const AddProductModal = ({ isOpen, onClose }) => {
-    // Get products, refreshData AND the preloaded dropdownData
-    const { products, refreshData, dropdownData } = useProduct();
+    const { refreshData, dropdownData } = useProduct();
+    const { categories, allData, loading: contextLoading } = dropdownData;
 
-    // Destructure preloaded data
-    const { categories, itemNames, allData, loading: contextLoading } = dropdownData;
-
-    const [formData, setFormData] = useState({
-        category: '',
-        productName: [], // Changed to array for multi-select
-    });
+    const [formData, setFormData] = useState(EMPTY);
     const [error, setError] = useState('');
     const [isSaving, setIsSaving] = useState(false);
     const [showToast, setShowToast] = useState(false);
-    const [successCount, setSuccessCount] = useState(0);
 
-    // No local useEffect for fetching! Data is already there.
+    // Name/code suggestions narrow to the typed category when it already exists
+    const categoryRows = allData.filter(row => norm(row[0]) === norm(formData.category));
+    const rows = categoryRows.length ? categoryRows : allData;
+    const nameOptions = uniq(rows.map(row => row[1]));
+    const codeOptions = uniq(rows.map(row => row[2]));
 
+    // Picking a known name or code fills the other fields from Product Details
     const handleChange = (e) => {
         const { name, value } = e.target;
-
-        // If category changes, clear selected item names
-        if (name === 'category') {
-            setFormData(prev => ({ ...prev, category: value, productName: [] }));
-        } else {
-            setFormData(prev => ({ ...prev, [name]: value }));
-        }
+        setFormData(prev => {
+            const next = { ...prev, [name]: value };
+            const col = name === 'productName' ? 1 : name === 'sku' ? 2 : null;
+            const match = col && rows.find(row => norm(row[col]) === norm(value));
+            if (match) Object.assign(next, { category: match[0], productName: match[1], sku: match[2] });
+            return next;
+        });
     };
-
-    // Filter item names based on selected category (using preloaded allData)
-    const filteredItemNames = formData.category
-        ? itemNames.filter(itemName => {
-            // Find all rows matching this item name and check if any match the selected category
-            return allData.some(row => row[1] === itemName && row[0] === formData.category);
-        })
-        : itemNames;
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
 
-        // Validation
-        if (!formData.category) {
-            setError('Please select a category');
+        const category = formData.category.trim();
+        const productName = formData.productName.trim();
+        const sku = formData.sku.trim();
+        if (!category || !productName || !sku) {
+            setError('Please fill Category, Item Name and Item Code');
             return;
         }
 
-        if (!formData.productName || formData.productName.length === 0) {
-            setError('Please select at least one item name');
+        const apiUrl = import.meta.env.VITE_WEB_API;
+        if (!apiUrl) {
+            setError('API URL is not configured');
             return;
         }
 
         setIsSaving(true);
-
-
         try {
-            const apiUrl = import.meta.env.VITE_WEB_API;
-            const sheetName = import.meta.env.VITE_SHEET_QR || "Item QR Code";
+            // Reuse the existing category spelling so the dropdown doesn't get case duplicates
+            const cat = categories.find(c => norm(c) === norm(category)) || category;
+            const exists = allData.some(row =>
+                norm(row[0]) === norm(cat) && norm(row[1]) === norm(productName) && norm(row[2]) === norm(sku));
 
-            // Removed local maxSnNum calculation to avoid race conditions.
-            // Using "Auto-Generated" placeholder so backend handles it atomically.
-
-            // Prepare all products with their serial numbers
-            const productsToAdd = formData.productName.map((selectedItem, index) => {
-                // Find the corresponding row from the fetched data
-                const matchingRow = allData.find(row => row[1] === selectedItem);
-                const codeName = matchingRow ? matchingRow[2] : selectedItem;
-
-                return {
-                    category: formData.category,
-                    productName: selectedItem,
-                    sku: codeName,
-                    codeName: codeName,
-                    sn: 'Auto-Generated'
-                };
-            });
-
-            // Send each product to Google Sheet (no local storage)
-            // Use concurrent requests for saving multiple products too
-            const savePromises = productsToAdd.map(product => {
-                // Format timestamp as 'YYYY-MM-DD HH:mm:ss'
-                const now = new Date();
-                const timestamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-
-                const sheetData = [
-                    timestamp,
-                    product.sn,
-                    product.category,
-                    product.productName,
-                    product.sku
-                ];
-
-                if (!apiUrl) return Promise.resolve({ success: false });
-
-                const formDataToSend = new URLSearchParams();
-                formDataToSend.append('action', 'insert');
-                formDataToSend.append('sheetName', sheetName);
-                formDataToSend.append('rowData', JSON.stringify(sheetData));
-
-                return fetch(apiUrl, {
-                    method: 'POST',
-                    body: formDataToSend
-                }).then(res => res.json());
-            });
-
-            // Wait for all saves
-            const results = await Promise.all(savePromises);
-            const failures = results.filter(r => !r.success && r.message !== "Data inserted successfully");
-
-            if (failures.length > 0) {
-                console.warn("Some products failed to save", failures);
-                setError('Some products failed to save. Please check the list.');
-            } else {
-                console.log(`✅ Saved ${productsToAdd.length} products to Google Sheet`);
-                // Refresh data from Google Sheet to show new products
-                refreshData();
-
-                // Success
-                setSuccessCount(productsToAdd.length);
-                setFormData({ productName: [], category: '' });
-                setError('');
-                setShowToast(true);
-
-                // Wait 3 seconds to allow data to refresh and user to see the message
-                setTimeout(() => {
-                    setShowToast(false);
-                    onClose();
-                }, 3000);
+            // batchInsert appends as-is; 'insert' would overwrite column B with a serial number
+            if (!exists) {
+                const res = await post(apiUrl, {
+                    action: 'batchInsert',
+                    sheetName: import.meta.env.VITE_SHEET_PRODUCT || 'Product Details',
+                    rowsData: JSON.stringify([[cat, productName, sku]]),
+                });
+                if (!res.success) throw new Error(res.error || 'Failed to save to Product Details');
             }
 
+            const now = new Date();
+            const p = (n) => String(n).padStart(2, '0');
+            const timestamp = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} ${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`;
+            const res = await post(apiUrl, {
+                action: 'insert',
+                sheetName: import.meta.env.VITE_SHEET_QR || 'Generated Item QR',
+                rowData: JSON.stringify([timestamp, 'Auto-Generated', cat, productName, sku]),
+            });
+            if (!res.success) throw new Error(res.error || 'Failed to save to Generated Item QR');
+
+            refreshData();
+            setFormData(EMPTY);
+            setShowToast(true);
+            setTimeout(() => {
+                setShowToast(false);
+                onClose();
+            }, 3000);
         } catch (err) {
-            console.error("Error saving products:", err);
-            setError('Failed to save products. Please try again.');
+            console.error('Error saving product:', err);
+            setError(err.message || 'Failed to save product. Please try again.');
         } finally {
             setIsSaving(false);
         }
     };
 
     const handleClose = () => {
-        setFormData({ productName: [], category: '' });
+        setFormData(EMPTY);
         setError('');
         onClose();
     };
 
     if (!isOpen) return null;
 
+    const fields = [
+        { name: 'category', label: 'Category', options: categories },
+        { name: 'productName', label: 'Item Name', options: nameOptions },
+        { name: 'sku', label: 'Item Code', options: codeOptions },
+    ];
+
     return (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-            {/* Removed overflow-hidden from here to allow dropdowns to float out */}
             <div className="bg-white rounded-lg shadow-2xl w-full max-w-md flex flex-col relative">
                 {/* Header */}
                 <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-gradient-to-r from-blue-50 to-indigo-50 rounded-t-lg">
@@ -173,37 +132,28 @@ const AddProductModal = ({ isOpen, onClose }) => {
                             </div>
                         )}
 
-                        {/* Category Dropdown */}
-                        <CustomSelect
-                            label="Category"
-                            name="category"
-                            value={formData.category}
-                            onChange={handleChange}
-                            options={categories}
-                            disabled={contextLoading}
-                            required
-                            placeholder={contextLoading ? "Loading..." : "Select Category"}
-                        />
-
-                        {/* Item Name Dropdown (Mapped to productName) - Multi-Select */}
-                        <CustomSelect
-                            label="Item Name (Select Multiple)"
-                            name="productName"
-                            value={formData.productName}
-                            onChange={handleChange}
-                            options={filteredItemNames}
-                            disabled={contextLoading || !formData.category}
-                            required
-                            placeholder={
-                                contextLoading
-                                    ? "Loading..."
-                                    : !formData.category
-                                        ? "Select Category First"
-                                        : "Select Item Names"
-                            }
-                            multiSelect={true}
-                            selectedValues={formData.productName}
-                        />
+                        {fields.map(f => (
+                            <div key={f.name}>
+                                <label htmlFor={`add-${f.name}`} className="block text-xs font-semibold text-gray-700 mb-1">
+                                    {f.label} <span className="text-red-500">*</span>
+                                </label>
+                                <input
+                                    id={`add-${f.name}`}
+                                    name={f.name}
+                                    list={`add-${f.name}-list`}
+                                    value={formData[f.name]}
+                                    onChange={handleChange}
+                                    disabled={contextLoading}
+                                    required
+                                    autoComplete="off"
+                                    placeholder={contextLoading ? 'Loading...' : `Type or select ${f.label}`}
+                                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-md h-[42px] focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:bg-gray-100 disabled:text-gray-400"
+                                />
+                                <datalist id={`add-${f.name}-list`}>
+                                    {f.options.map(o => <option key={o} value={o} />)}
+                                </datalist>
+                            </div>
+                        ))}
 
                         {/* Footer Buttons (Inside Form) */}
                         <div className="pt-4 border-t border-gray-100 flex justify-end gap-2">
@@ -226,7 +176,7 @@ const AddProductModal = ({ isOpen, onClose }) => {
                                         Saving...
                                     </>
                                 ) : (
-                                    'Save Products'
+                                    'Save Product'
                                 )}
                             </button>
                         </div>
@@ -242,7 +192,7 @@ const AddProductModal = ({ isOpen, onClose }) => {
                             </div>
                             <div>
                                 <h3 className="text-2xl font-bold text-slate-800 mb-1">Success!</h3>
-                                <p className="text-slate-600 font-medium">{successCount} product(s) added</p>
+                                <p className="text-slate-600 font-medium">Product added to Pending</p>
                             </div>
                             <div className="bg-blue-50 text-blue-700 px-4 py-2 rounded-full text-sm font-medium flex items-center gap-2 animate-pulse mt-2">
                                 <Loader2 size={16} className="animate-spin" />
